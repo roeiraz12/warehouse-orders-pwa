@@ -9,14 +9,47 @@ import { createOrderService } from '../../supabase/functions/_shared/service.ts'
  */
 
 const STORAGE_KEY = 'order-manager.db.v2';
+const SAVED_AT_KEY = 'order-manager.db.savedAt';
 
 // Small delay so loading states behave like the network.
 const latency = () => new Promise((r) => setTimeout(r, 60));
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const HOUR = 3600_000;
+
+/** Moves every ISO timestamp in the saved demo data forward by `deltaMs`. */
+function shiftDates<T>(value: T, deltaMs: number): T {
+  if (typeof value === 'string') {
+    return (ISO_DATE.test(value) ? new Date(Date.parse(value) + deltaMs).toISOString() : value) as T;
+  }
+  if (Array.isArray(value)) return value.map((v) => shiftDates(v, deltaMs)) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, shiftDates(v, deltaMs)]),
+    ) as T;
+  }
+  return value;
+}
+
+/**
+ * Demo data is saved on the visitor's device. Without this, someone coming back
+ * days later would find every order long overdue. The saved state is rebased so
+ * that "now" stays where it was when it was last saved: the same orders are new,
+ * due soon or late, and any changes the visitor made are kept.
+ */
 function read(): Partial<MemoryState> {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as MemoryState;
+    if (raw) {
+      const state = JSON.parse(raw) as MemoryState;
+      const savedAt = Number(localStorage.getItem(SAVED_AT_KEY));
+      if (!savedAt) return buildSeed(); // saved before rebasing existed: start fresh
+      const delta = Date.now() - savedAt;
+      if (delta < HOUR) return state;
+      const rebased = shiftDates(state, delta);
+      write(rebased);
+      return rebased;
+    }
   } catch {
     // Storage blocked or corrupted — fall through to a fresh seed.
   }
@@ -26,6 +59,7 @@ function read(): Partial<MemoryState> {
 function write(state: MemoryState) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(SAVED_AT_KEY, String(Date.now()));
   } catch {
     // Private mode / quota — the in-memory copy still works for this session.
   }
